@@ -51,7 +51,8 @@ def _live_descendants(root_pid):
              "[Console]::OutputEncoding=[Text.Encoding]::UTF8; "
              "Get-CimInstance Win32_Process | "
              "Select-Object ProcessId,ParentProcessId | ConvertTo-Json -Compress"],
-            capture_output=True, timeout=10)
+            capture_output=True, timeout=10,
+            creationflags=CREATE_NO_WINDOW)
         text = out.stdout.decode("utf-8", errors="replace") or ""
     except Exception:
         return True  # 查询失败时保守认为仍在运行

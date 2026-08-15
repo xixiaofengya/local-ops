@@ -66,6 +66,9 @@ else:  # pragma: no cover - macOS
 
 IS_WIN = sys.platform == "win32"
 IS_MAC = sys.platform == "darwin"
+# 无控制台父进程（pythonw）拉起控制台子进程时，每个子进程都会自建
+# 可见控制台窗口；所有内部子进程统一加 CREATE_NO_WINDOW 防闪烁。
+NO_WINDOW_FLAG = 0x08000000 if IS_WIN else 0
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 VERSION_PATH = os.path.join(BASE_DIR, "VERSION")
@@ -108,6 +111,7 @@ STATIC_DIR = os.path.join(BASE_DIR, "static")
 THEMES_DIR = os.path.join(STATIC_DIR, "themes")
 CONFIG_PATH = os.path.join(DATA_DIR, "config.json")
 INSTANCE_LOCK_PATH = os.path.join(DATA_DIR, "console.lock")
+CONSOLE_PORT_PATH = os.path.join(DATA_DIR, "console.port")
 
 CURRENT_SCHEMA_VERSION = 1
 
@@ -651,7 +655,8 @@ def run_cmd(args, timeout=SUBPROCESS_TIMEOUT):
     """运行命令并返回 stdout；任何异常/超时都返回空串，绝不上抛。"""
     try:
         r = subprocess.run(args, capture_output=True, text=True,
-                           errors="replace", timeout=timeout)
+                           errors="replace", timeout=timeout,
+                           creationflags=NO_WINDOW_FLAG)
         return r.stdout or ""
     except Exception:
         LOG.exception("命令执行失败: %r", args)
@@ -675,7 +680,8 @@ def _win_powershell(script, timeout=SUBPROCESS_TIMEOUT):
             ["powershell", "-NoProfile", "-NonInteractive",
              "-ExecutionPolicy", "Bypass", "-Command",
              "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + script],
-            capture_output=True, timeout=timeout)
+            capture_output=True, timeout=timeout,
+            creationflags=NO_WINDOW_FLAG)
         return r.stdout.decode("utf-8", errors="replace") or ""
     except Exception:
         LOG.exception("PowerShell 执行失败")
@@ -2136,7 +2142,8 @@ def _pick_path_windows(what):
         r = subprocess.run(
             ["powershell", "-NoProfile", "-NonInteractive",
              "-ExecutionPolicy", "Bypass", "-Command", script],
-            capture_output=True, text=True, errors="replace", timeout=180)
+            capture_output=True, text=True, errors="replace", timeout=180,
+            creationflags=NO_WINDOW_FLAG)
     except Exception:
         return None, False
     if r.returncode != 0:
@@ -4386,9 +4393,14 @@ def find_console_instances():
     candidates = []
     for pid, info in snap.items():
         args = info.get("args") or ""
+        comm = (info.get("comm") or "").lower()
         if (pid == SELF_PID or info.get("uid") != SELF_UID
                 or "server.py" not in args
                 or "--restart-helper" in args):
+            continue
+        if IS_WIN and comm and "python" not in comm:
+            # Windows 只认 python 解释器进程：命令行恰好包含 "server.py"
+            # 的无关进程（PowerShell 包装器、编辑器助手等）会误判成实例。
             continue
         candidates.append(pid)
     cwds = lsof_cwds(candidates)
@@ -4435,9 +4447,16 @@ end run"""
 
 
 def _launcher_alert(message):
-    """Windows 无 osascript：只进日志。"""
+    """Windows 无 osascript：日志 + console.log 双写（pythonw 无控制台）。"""
     if IS_WIN:
         LOG.error("启动器告警（Windows）：%s", message)
+        try:
+            os.makedirs(LOGS_DIR, mode=0o700, exist_ok=True)
+            with open(os.path.join(LOGS_DIR, "console.log"), "a",
+                      encoding="utf-8") as f:
+                f.write("启动器告警（Windows）：%s\n" % message)
+        except OSError:
+            pass
         return
     script = """on run argv
 display alert "总控台" message (item 1 of argv) as critical
@@ -4451,12 +4470,12 @@ end run"""
 
 def launcher_main():
     """start.command / start.bat 的无命令启动入口。"""
-    instances = find_console_instances()
     if IS_WIN:
         # Windows 没有 osascript 重启对话框：已有实例就打开页面，否则启动。
-        if instances:
-            ports = [p for item in instances for p in item["ports"]]
-            port = min(ports) if ports else PORT_START
+        # 与 macOS 等价效果但机制不同——读 console.port + HTTP 健康检查，
+        # 毫秒级完成；全量进程扫描在双击场景下要 30 秒以上且易误判。
+        port = _find_running_console_port()
+        if port is not None:
             webbrowser.open("http://%s:%d/" % (HOST, port))
             return
         try:
@@ -4465,6 +4484,7 @@ def launcher_main():
             _launcher_alert("总控台启动失败。请检查数据目录权限和 console.log。")
             raise
         return
+    instances = find_console_instances()
     if not instances:
         try:
             main(log_to_file=True)
@@ -4514,10 +4534,14 @@ def launcher_main():
 
 def schedule_console_restart(server, preferred_port):
     """启动独立 helper，响应发出后关闭当前 HTTP 服务。"""
+    kwargs = {"cwd": BASE_DIR, "close_fds": True}
+    if IS_WIN:
+        kwargs["creationflags"] = NO_WINDOW_FLAG
+    else:
+        kwargs["start_new_session"] = True
     helper = subprocess.Popen(
         [sys.executable, os.path.abspath(__file__), "--restart-helper",
-         str(SELF_PID), str(int(preferred_port))],
-        cwd=BASE_DIR, start_new_session=True, close_fds=True)
+         str(SELF_PID), str(int(preferred_port))], **kwargs)
 
     def _shutdown():
         time.sleep(0.25)
@@ -4547,6 +4571,70 @@ def restart_helper(old_pid, preferred_port):
     return 0
 
 
+def _write_console_port(port):
+    """把实际监听端口写入数据目录，供双击启动器毫秒级探测。"""
+    tmp = CONSOLE_PORT_PATH + ".tmp"
+    try:
+        with open(tmp, "w", encoding="ascii") as f:
+            f.write("%d\n" % port)
+        os.replace(tmp, CONSOLE_PORT_PATH)
+    except OSError:
+        pass
+
+
+def _clear_console_port():
+    """正常退出时清掉端口文件；残留文件不致命（探测以 HTTP 为准）。"""
+    try:
+        os.remove(CONSOLE_PORT_PATH)
+    except OSError:
+        pass
+
+
+def _console_health_ok(port, timeout=0.8):
+    """HTTP 健康探测：确认该端口上确实是本项目的总控台。"""
+    try:
+        req = urllib.request.Request(
+            "http://%s:%d/api/health" % (HOST, port),
+            headers={"User-Agent": "console-launcher"})
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            if resp.status != 200:
+                return False
+            data = json.loads(resp.read(4096).decode("utf-8", "replace")
+                              or "{}")
+    except Exception:
+        return False
+    return (isinstance(data, dict)
+            and data.get("ok") is True
+            and data.get("status") in ("ok", "degraded")
+            and isinstance(data.get("version"), str))
+
+
+def _find_running_console_port():
+    """快速定位已在运行的总控台端口（Windows 双击启动器专用）。
+
+    优先读数据目录的 console.port，再兜底扫 9600-9609 健康检查。
+    只做毫秒级 HTTP 探测，不做进程扫描（CIM 扫描在双击场景下要
+    30 秒以上，且易把无关进程误判成实例）。
+    """
+    candidates = []
+    try:
+        with open(CONSOLE_PORT_PATH, "r", encoding="ascii") as f:
+            value = f.read(64).strip()
+        if re.fullmatch(r"[0-9]+", value):
+            port = int(value)
+            if PORT_START <= port < PORT_START + PORT_TRIES:
+                candidates.append(port)
+    except (OSError, ValueError):
+        pass
+    for port in range(PORT_START, PORT_START + PORT_TRIES):
+        if port not in candidates:
+            candidates.append(port)
+    for port in candidates:
+        if _console_health_ok(port):
+            return port
+    return None
+
+
 def _run_console(preferred_port=None, open_browser=True):
     logging.basicConfig(
         level=logging.INFO,
@@ -4574,6 +4662,7 @@ def _run_console(preferred_port=None, open_browser=True):
         sys.exit(1)
 
     print("总控台已启动: http://%s:%d/  (Ctrl+C 停止)" % (HOST, port), flush=True)
+    _write_console_port(port)
     if open_browser:
         open_browser_later(port)
     try:
@@ -4582,6 +4671,7 @@ def _run_console(preferred_port=None, open_browser=True):
         pass
     finally:
         server.server_close()
+        _clear_console_port()
         print("已停止", flush=True)
 
 
@@ -4608,11 +4698,18 @@ def redirect_console_output():
         os.dup2(fd, 2)
     finally:
         os.close(fd)
-    for stream in (sys.stdout, sys.stderr):
-        try:
-            stream.reconfigure(line_buffering=True)
-        except (AttributeError, OSError):
-            pass
+    # 必须重建 Python 层流对象：Windows 控制台场景下 sys.stdout/stderr 是
+    # 直接持有控制台句柄的 WindowsConsoleIO（PEP 528），dup2 不会影响它们，
+    # 输出会继续飞向控制台窗口；窗口一关，后续写入直接 OSError(9) 句柄无效，
+    # 导致服务进程带着 "lost sys.stderr" 崩溃。
+    # 新流用独立 dup 的 fd 包装：旧流对象被回收时 close 的是原始 fd 1/2，
+    # 不会波及新流；旧流引用保留在函数属性上，避免解释器退出前提前回收。
+    prev = (sys.stdout, sys.stderr)
+    sys.stdout = open(os.dup(1), "w", encoding="utf-8",
+                      errors="replace", buffering=1)
+    sys.stderr = open(os.dup(2), "w", encoding="utf-8",
+                      errors="replace", buffering=1)
+    redirect_console_output._prev = prev
 
 
 def main(preferred_port=None, open_browser=True, log_to_file=False):
@@ -4630,10 +4727,16 @@ def main(preferred_port=None, open_browser=True, log_to_file=False):
     if instance_lock is None:
         print("总控台已在运行（同一数据目录只允许一个实例）。", flush=True)
         if open_browser:
-            instances = find_console_instances()
-            ports = [port for item in instances for port in item.get("ports", [])]
-            if ports:
-                webbrowser.open("http://%s:%d/" % (HOST, min(ports)))
+            if IS_WIN:
+                port = _find_running_console_port()
+                if port is not None:
+                    webbrowser.open("http://%s:%d/" % (HOST, port))
+            else:
+                instances = find_console_instances()
+                ports = [port for item in instances
+                         for port in item.get("ports", [])]
+                if ports:
+                    webbrowser.open("http://%s:%d/" % (HOST, min(ports)))
         return False
     try:
         _run_console(preferred_port, open_browser)

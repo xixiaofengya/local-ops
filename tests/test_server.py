@@ -1079,6 +1079,79 @@ class ConsoleRestartTests(unittest.TestCase):
         self.assertEqual(found[0]["ports"], [9600])
         self.assertEqual(found[1]["ports"], [9601])
 
+    def test_instance_discovery_ignores_non_python_processes_on_windows(self):
+        # 命令行里恰好包含 "server.py" 的无关进程（PowerShell 包装器等）
+        # 不得被认作控制台实例，否则启动器会误开浏览器后直接退出。
+        if not server.IS_WIN:
+            self.skipTest("Windows 进程名过滤")
+        snap = {
+            72001: {"uid": server.SELF_UID,
+                    "comm": r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                    "args": "powershell -Command \"... server.py ...\"",
+                    "etime": 1},
+            72002: {"uid": server.SELF_UID,
+                    "comm": r"F:\Python\Python312\python.exe",
+                    "args": "python server.py --launcher",
+                    "etime": 2},
+        }
+        with mock.patch.object(server, "ps_snapshot", return_value=snap), \
+                mock.patch.object(server, "lsof_cwds", return_value={
+                    72001: server.BASE_DIR,
+                    72002: server.BASE_DIR,
+                }), \
+                mock.patch.object(server, "scan_listeners",
+                                  return_value={(72002, 9600)}):
+            found = server.find_console_instances()
+        self.assertEqual([item["pid"] for item in found], [72002])
+
+    def test_find_running_console_port_prefers_port_file(self):
+        # 端口文件有效且健康检查通过时直接命中，不扫端口段。
+        with mock.patch.object(server, "open",
+                               mock.mock_open(read_data="9603\n")), \
+                mock.patch.object(server, "_console_health_ok",
+                                  return_value=True) as health:
+            port = server._find_running_console_port()
+        self.assertEqual(port, 9603)
+        health.assert_called_once_with(9603)
+
+    def test_find_running_console_port_falls_back_to_scan(self):
+        # 端口文件缺失/失效时兜底扫 9600-9609。
+        with mock.patch.object(server, "open",
+                               mock.mock_open(read_data="not-a-port")), \
+                mock.patch.object(server, "_console_health_ok",
+                                  side_effect=lambda p: p == 9607) as health:
+            port = server._find_running_console_port()
+        self.assertEqual(port, 9607)
+        self.assertEqual(health.call_count, 8)  # 9600..9607 依次探测
+
+    def test_find_running_console_port_none_when_no_instance(self):
+        with mock.patch.object(server, "open", side_effect=OSError()), \
+                mock.patch.object(server, "_console_health_ok",
+                                  return_value=False):
+            self.assertIsNone(server._find_running_console_port())
+
+    def test_launcher_windows_starts_when_no_instance(self):
+        if not server.IS_WIN:
+            self.skipTest("Windows 启动器语义")
+        with mock.patch.object(server, "_find_running_console_port",
+                               return_value=None), \
+                mock.patch.object(server, "webbrowser") as wb, \
+                mock.patch.object(server, "main") as m:
+            server.launcher_main()
+        wb.open.assert_not_called()
+        m.assert_called_once_with(log_to_file=True)
+
+    def test_launcher_windows_opens_existing_instance(self):
+        if not server.IS_WIN:
+            self.skipTest("Windows 启动器语义")
+        with mock.patch.object(server, "_find_running_console_port",
+                               return_value=9600), \
+                mock.patch.object(server, "webbrowser") as wb, \
+                mock.patch.object(server, "main") as m:
+            server.launcher_main()
+        wb.open.assert_called_once_with("http://127.0.0.1:9600/")
+        m.assert_not_called()
+
     def test_panel_restart_spawns_helper_before_shutdown(self):
         class FakeServer:
             def __init__(self):
